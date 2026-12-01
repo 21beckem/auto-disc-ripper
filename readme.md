@@ -4,6 +4,7 @@
 
 ```bash
 winget install MakeMKV
+python -m pip install windows-curses
 ```
 
 **Ubuntu**
@@ -25,3 +26,11 @@ Open the MakeMKV GUI once and enter this Key under **Help** > **Register**
 ```bash
 python autorip.py
 ```
+
+When a disc is detected, the script scans and lists its titles. Titles at or
+above the recommended 40-minute minimum are shown first; press `m` to include
+shorter or unknown-duration titles. Use the arrow keys to move, Space or Enter
+to select/deselect titles, or press `a` to add all recommended titles to the
+selection. Press `e` to export the selection. The list shows duration, chapter
+count, file size, and source when MakeMKV provides them. Press `q` to skip the
+disc.

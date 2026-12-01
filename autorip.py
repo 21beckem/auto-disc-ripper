@@ -1,4 +1,7 @@
 import ctypes
+import csv
+import curses
+from dataclasses import dataclass
 from datetime import datetime
 import os
 from pathlib import Path
@@ -19,12 +22,26 @@ DRIVE_ID = "E:" if platform.system() == "Windows" else "/dev/sr0"
 # MakeMKV disc index ("disc:0" is the first optical drive on both OSes)
 MAKEMKV_DISC = "disc:0"
 
-# Minimum title length in seconds (2400s = 40 mins)
+# Recommended minimum title duration (40 minutes); shorter titles remain selectable.
 MIN_LENGTH_SECONDS = 2400
+
+# Recommended maximum title duration (60 minutes); longer titles remain selectable.
+MAX_LENGTH_SECONDS = 3600
 
 # Optional: Explicit path to makemkvcon if not in your system PATH
 CUSTOM_MAKEMKV_PATH = None
 # ---------------------
+
+
+@dataclass
+class DiscTitle:
+    title_id: int
+    name: str
+    filename: str
+    duration: str
+    chapters: str
+    file_size: str
+    source: str
 
 
 def get_makemkv_exe() -> str:
@@ -132,6 +149,280 @@ def eject_drive(drive_id: str):
         subprocess.run(["eject", drive_id], check=False)
 
 
+def scan_disc(makemkv_exe: str, disc_id: str) -> list[DiscTitle]:
+    """Scan a disc and return MakeMKV's title IDs, names, and output filenames."""
+    result = subprocess.run(
+        [makemkv_exe, "-r", "info", disc_id],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"MakeMKV scan failed with exit code {result.returncode}:\n{result.stdout}"
+        )
+
+    title_attributes: dict[int, dict[int, str]] = {}
+    for line in result.stdout.splitlines():
+        if not line.startswith("TINFO:"):
+            continue
+
+        try:
+            fields = next(
+                csv.reader([line.split(":", 1)[1]], escapechar="\\", strict=True)
+            )
+            title_id, attribute_id = int(fields[0]), int(fields[1])
+            value = fields[3]
+        except (csv.Error, IndexError, ValueError) as error:
+            raise RuntimeError(f"Could not parse MakeMKV title data: {line}") from error
+
+        title_attributes.setdefault(title_id, {})[attribute_id] = value
+
+    titles = []
+    for title_id, attributes in sorted(title_attributes.items()):
+        name = attributes.get(2, "").strip()
+        filename = attributes.get(27, "").strip()
+        if name or filename:
+            titles.append(
+                DiscTitle(
+                    title_id=title_id,
+                    name=name or filename,
+                    filename=filename,
+                    duration=attributes.get(9, "").strip(),
+                    chapters=attributes.get(8, "").strip(),
+                    file_size=attributes.get(10, "").strip(),
+                    source=attributes.get(16, "").strip(),
+                )
+            )
+
+    if not titles:
+        raise RuntimeError(
+            "MakeMKV did not report any titles. Scan output:\n" + result.stdout
+        )
+    return titles
+
+
+def duration_to_seconds(duration: str) -> int | None:
+    parts = duration.split(":")
+    if len(parts) not in (2, 3):
+        return None
+
+    try:
+        values = [int(part) for part in parts]
+    except ValueError:
+        return None
+
+    if any(value < 0 for value in values) or values[-1] >= 60:
+        return None
+    if len(values) == 3:
+        hours, minutes, seconds = values
+        if minutes >= 60:
+            return None
+        return hours * 3600 + minutes * 60 + seconds
+
+    minutes, seconds = values
+    return minutes * 60 + seconds
+
+
+def _title_picker(
+    stdscr, disc_label: str, titles: list[DiscTitle]
+) -> list[DiscTitle] | None:
+    recommended = [
+        title
+        for title in titles
+        if (duration := duration_to_seconds(title.duration)) is not None
+        and duration >= MIN_LENGTH_SECONDS
+        and duration <= MAX_LENGTH_SECONDS
+    ]
+    recommended_ids = {title.title_id for title in recommended}
+    optional_count = len(titles) - len(recommended)
+    selected_ids: set[int] = set()
+    cursor_id = recommended[0].title_id if recommended else None
+    cursor_index = 0
+    scroll_offset = 0
+    show_more = False
+    notice = ""
+    stdscr.keypad(True)
+
+    has_colors = curses.has_colors()
+    if has_colors:
+        curses.start_color()
+        curses.init_pair(1, curses.COLOR_CYAN, curses.COLOR_BLACK)
+        curses.init_pair(2, curses.COLOR_GREEN, curses.COLOR_BLACK)
+        curses.init_pair(3, curses.COLOR_YELLOW, curses.COLOR_BLACK)
+
+    def visible_titles() -> list[DiscTitle]:
+        return titles if show_more else recommended
+
+    while True:
+        stdscr.erase()
+        height, width = stdscr.getmaxyx()
+
+        def write_line(row: int, text: str, attribute: int = curses.A_NORMAL):
+            if 0 <= row < height and width > 2:
+                stdscr.addnstr(row, 1, text, width - 2, attribute)
+
+        if height < 10:
+            write_line(0, f"AUTO DISC RIPPER  |  {disc_label}")
+            write_line(2, "Resize the terminal to at least 10 rows.")
+            write_line(height - 1, "q: cancel")
+            stdscr.refresh()
+            if stdscr.getch() in (ord("q"), 27):
+                return None
+            continue
+
+        visible = visible_titles()
+        if cursor_id is not None:
+            visible_ids = [title.title_id for title in visible]
+            if cursor_id in visible_ids:
+                cursor_index = visible_ids.index(cursor_id)
+            else:
+                cursor_index = min(max(0, cursor_index), max(0, len(visible) - 1))
+                cursor_id = visible[cursor_index].title_id if visible else None
+        else:
+            cursor_index = 0
+
+        hidden_selected = len(selected_ids - {title.title_id for title in visible})
+        selected_summary = f"Selected: {len(selected_ids)}"
+        if hidden_selected:
+            selected_summary += f" ({hidden_selected} hidden; press m to review)"
+
+        accent = (
+            curses.color_pair(1) | curses.A_BOLD
+            if has_colors
+            else curses.A_BOLD
+        )
+        write_line(0, f"AUTO DISC RIPPER  |  {disc_label}", accent)
+        write_line(
+            1,
+            f"Recommended: >= {MIN_LENGTH_SECONDS // 60} min & <= {MAX_LENGTH_SECONDS // 60} min  |  "
+            f"{len(recommended)} recommended  |  {optional_count} others",
+        )
+        write_line(2, selected_summary)
+        write_line(3, "-" * (width - 2))
+        title_width = max(16, min(40, width - 78))
+        write_line(
+            4,
+            f"{'SEL':<3}  {'STATUS':<13}  {'TITLE':<{title_width}}  "
+            f"{'DURATION':>8}  {'CHAPTERS':>8}  {'SIZE':>8}  SOURCE",
+            accent,
+        )
+
+        footer_top = height - 3
+        list_rows = max(0, footer_top - 5)
+        if visible:
+            if cursor_index < scroll_offset:
+                scroll_offset = cursor_index
+            elif cursor_index >= scroll_offset + list_rows:
+                scroll_offset = cursor_index - list_rows + 1
+            scroll_offset = min(
+                scroll_offset, max(0, len(visible) - list_rows)
+            )
+
+            for row_offset in range(list_rows):
+                title_index = scroll_offset + row_offset
+                if title_index >= len(visible):
+                    break
+                title = visible[title_index]
+                is_recommended = title.title_id in recommended_ids
+                status = "RECOMMENDED" if is_recommended else "OTHER"
+                selected_mark = "[x]" if title.title_id in selected_ids else "[ ]"
+                duration = title.duration or "unknown"
+                chapters = f"{title.chapters} ch" if title.chapters else "-"
+                size = title.file_size or "-"
+                title_name = title.name[:title_width]
+                title_text = (
+                    f"{selected_mark:<3}  {status:<13}  "
+                    f"{title_name:<{title_width}}  {duration:>8}  "
+                    f"{chapters:>8}  {size:>8}  {title.source}"
+                )
+                if has_colors and title.title_id in selected_ids:
+                    attribute = curses.color_pair(2) | curses.A_BOLD
+                elif has_colors and not is_recommended:
+                    attribute = curses.color_pair(3)
+                else:
+                    attribute = curses.A_NORMAL
+                if title_index == cursor_index:
+                    attribute |= curses.A_REVERSE
+                write_line(5 + row_offset, title_text, attribute)
+        else:
+            write_line(
+                5,
+                "No recommended titles. Press m to show other titles.",
+            )
+            scroll_offset = 0
+
+        write_line(footer_top, "-" * (width - 2))
+        write_line(
+            height - 2,
+            "[Up]/[Down] move | [Space] select | [a] add recommended | [m] more | [e] export | [q] cancel",
+        )
+        write_line(height - 1, notice)
+        stdscr.refresh()
+
+        key = stdscr.getch()
+        if key in (ord("q"), 27):
+            return None
+        if key in (ord("m"), ord("M")):
+            current_id = visible[cursor_index].title_id if visible else None
+            show_more = not show_more
+            visible = visible_titles()
+            visible_ids = [title.title_id for title in visible]
+            if current_id in visible_ids:
+                cursor_id = current_id
+            elif visible:
+                cursor_id = visible[min(cursor_index, len(visible) - 1)].title_id
+            notice = (
+                f"Showing all {len(visible)} titles."
+                if show_more
+                else "Showing recommended titles only."
+            )
+            continue
+        if key in (ord("a"), ord("A")):
+            selected_ids.update(recommended_ids)
+            notice = f"All {len(recommended_ids)} recommended titles selected."
+            continue
+        if key == curses.KEY_UP and visible:
+            cursor_index = max(0, cursor_index - 1)
+            cursor_id = visible[cursor_index].title_id
+            notice = ""
+        elif key == curses.KEY_DOWN and visible:
+            cursor_index = min(len(visible) - 1, cursor_index + 1)
+            cursor_id = visible[cursor_index].title_id
+            notice = ""
+        elif key in (curses.KEY_PPAGE, curses.KEY_HOME) and visible:
+            step = list_rows if key == curses.KEY_PPAGE else len(visible)
+            cursor_index = max(0, cursor_index - step)
+            cursor_id = visible[cursor_index].title_id
+            notice = ""
+        elif key in (curses.KEY_NPAGE, curses.KEY_END) and visible:
+            step = list_rows if key == curses.KEY_NPAGE else len(visible)
+            cursor_index = min(len(visible) - 1, cursor_index + step)
+            cursor_id = visible[cursor_index].title_id
+            notice = ""
+        elif key in (ord(" "), curses.KEY_ENTER, 10, 13) and visible:
+            title_id = visible[cursor_index].title_id
+            if title_id in selected_ids:
+                selected_ids.remove(title_id)
+                notice = "Title deselected."
+            else:
+                selected_ids.add(title_id)
+                notice = "Title selected."
+        elif key in (ord("e"), ord("E")):
+            if selected_ids:
+                return [
+                    title for title in titles if title.title_id in selected_ids
+                ]
+            notice = "Select at least one title before exporting."
+
+
+def pick_titles(
+    disc_label: str, titles: list[DiscTitle]
+) -> list[DiscTitle] | None:
+    return curses.wrapper(_title_picker, disc_label, titles)
+
+
 def main():
     makemkv_exe = get_makemkv_exe()
 
@@ -157,28 +448,43 @@ def main():
             if label:
                 # Sanitize invalid folder characters
                 safe_name = re.sub(r'[\\/:*?"<>|]', "_", label)
-                timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                target_folder = base_dir / f"{safe_name}_{timestamp}"
-                target_folder.mkdir(parents=True, exist_ok=True)
 
                 now_str = datetime.now().strftime("%H:%M:%S")
                 print(f"[{now_str}] Disc detected: '{label}'")
-                print(f"Ripping to: {target_folder}")
+                print("Scanning disc titles...")
+                titles = scan_disc(makemkv_exe, MAKEMKV_DISC)
+                selected_titles = pick_titles(label, titles)
 
-                cmd = [
-                    makemkv_exe,
-                    "mkv",
-                    MAKEMKV_DISC,
-                    "all",
-                    str(target_folder),
-                    f"--minlength={MIN_LENGTH_SECONDS}",
-                    "--progress=-same",
-                ]
+                if selected_titles:
+                    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                    target_folder = base_dir / f"{safe_name}_{timestamp}"
+                    target_folder.mkdir(parents=True, exist_ok=True)
+                    print(f"Ripping to: {target_folder}")
 
-                subprocess.run(cmd, check=False)
+                    failures = []
+                    for title in selected_titles:
+                        print(f"Exporting: {title.name}")
+                        cmd = [
+                            makemkv_exe,
+                            "mkv",
+                            MAKEMKV_DISC,
+                            str(title.title_id),
+                            str(target_folder),
+                            "--progress=-same",
+                        ]
+                        result = subprocess.run(cmd, check=False)
+                        if result.returncode != 0:
+                            failures.append(title.name)
+
+                    if failures:
+                        print(
+                            "Failed to export: " + ", ".join(failures)
+                        )
+                else:
+                    print("No titles selected.")
 
                 done_str = datetime.now().strftime("%H:%M:%S")
-                print(f"[{done_str}] Rip complete! Ejecting...\n")
+                print(f"[{done_str}] Finished. Ejecting...\n")
 
                 play_chime()
                 eject_drive(DRIVE_ID)
