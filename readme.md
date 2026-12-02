@@ -33,4 +33,8 @@ shorter or unknown-duration titles. Use the arrow keys to move, Space or Enter
 to select/deselect titles, or press `a` to add all recommended titles to the
 selection. Press `e` to export the selection. The list shows duration, chapter
 count, file size, and source when MakeMKV provides them. Press `q` to skip the
-disc.
+disc. During export, a themed progress screen shows the active title's progress,
+overall progress across the selected titles, the current MakeMKV stage, elapsed
+time, and an estimated time remaining. Progress bars track only the "Saving to
+MKV file" stage; overall progress is weighted by MakeMKV's reported file sizes
+in bytes (falling back to title durations if a size is unavailable).

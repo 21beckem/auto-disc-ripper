@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import time
+import argparse
 
 # --- CONFIGURATION ---
 # Leave as None to use defaults (C:\Rips on Windows, ~/Rips on Ubuntu)
@@ -32,6 +33,7 @@ MAX_LENGTH_SECONDS = 3600
 CUSTOM_MAKEMKV_PATH = None
 # ---------------------
 
+skip_prompt = False  # Global variable to control skipping the title selection prompt
 
 @dataclass
 class DiscTitle:
@@ -42,6 +44,7 @@ class DiscTitle:
     chapters: str
     file_size: str
     source: str
+    file_size_bytes: int | None = None
 
 
 def get_makemkv_exe() -> str:
@@ -184,6 +187,10 @@ def scan_disc(makemkv_exe: str, disc_id: str) -> list[DiscTitle]:
         name = attributes.get(2, "").strip()
         filename = attributes.get(27, "").strip()
         if name or filename:
+            try:
+                file_size_bytes = int(attributes.get(11, "").strip())
+            except ValueError:
+                file_size_bytes = None
             titles.append(
                 DiscTitle(
                     title_id=title_id,
@@ -193,6 +200,7 @@ def scan_disc(makemkv_exe: str, disc_id: str) -> list[DiscTitle]:
                     chapters=attributes.get(8, "").strip(),
                     file_size=attributes.get(10, "").strip(),
                     source=attributes.get(16, "").strip(),
+                    file_size_bytes=file_size_bytes,
                 )
             )
 
@@ -228,6 +236,7 @@ def duration_to_seconds(duration: str) -> int | None:
 def _title_picker(
     stdscr, disc_label: str, titles: list[DiscTitle]
 ) -> list[DiscTitle] | None:
+    global skip_prompt
     recommended = [
         title
         for title in titles
@@ -244,6 +253,10 @@ def _title_picker(
     show_more = False
     notice = ""
     stdscr.keypad(True)
+    if skip_prompt:
+        return [
+            title for title in titles if title.title_id in recommended_ids
+        ]
 
     has_colors = curses.has_colors()
     if has_colors:
@@ -423,8 +436,221 @@ def pick_titles(
     return curses.wrapper(_title_picker, disc_label, titles)
 
 
+def _parse_makemkv_progress_line(
+    line: str,
+) -> tuple[float | None, float | None, str | None] | None:
+    record, separator, values = line.partition(":")
+    if not separator or record not in {"PRGV", "PRGC"}:
+        return None
+
+    try:
+        fields = next(csv.reader([values], escapechar="\\", strict=True))
+    except csv.Error:
+        return None
+
+    if record == "PRGV":
+        try:
+            current, total, maximum = (int(value) for value in fields[:3])
+        except (ValueError, TypeError):
+            return None
+        if maximum <= 0:
+            return None
+        return (
+            min(1.0, max(0.0, current / maximum)),
+            min(1.0, max(0.0, total / maximum)),
+            None,
+        )
+
+    if len(fields) >= 3:
+        return None, None, fields[2]
+    return None
+
+
+def _parse_makemkv_message(line: str) -> str | None:
+    if not line.startswith("MSG:"):
+        return None
+    try:
+        fields = next(
+            csv.reader([line.partition(":")[2]], escapechar="\\", strict=True)
+        )
+    except csv.Error:
+        return None
+    return fields[3] if len(fields) >= 4 else None
+
+
+def _format_elapsed(seconds: int) -> str:
+    minutes, seconds = divmod(seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours:02}:{minutes:02}:{seconds:02}"
+    return f"{minutes:02}:{seconds:02}"
+
+
+def _title_progress_weights(titles: list[DiscTitle]) -> list[float]:
+    sizes = [title.file_size_bytes for title in titles]
+    if all(size is not None and size > 0 for size in sizes):
+        return [float(size) for size in sizes if size is not None]
+
+    durations = [duration_to_seconds(title.duration) for title in titles]
+    if all(duration is not None and duration > 0 for duration in durations):
+        return [float(duration) for duration in durations if duration is not None]
+    return [1.0] * len(titles)
+
+
+def _export_progress(
+    stdscr,
+    makemkv_exe: str,
+    titles: list[DiscTitle],
+    target_folder: Path,
+) -> tuple[list[str], list[str]]:
+    stdscr.keypad(True)
+    has_colors = curses.has_colors()
+    if has_colors:
+        curses.start_color()
+        curses.init_pair(1, curses.COLOR_CYAN, curses.COLOR_BLACK)
+        curses.init_pair(2, curses.COLOR_GREEN, curses.COLOR_BLACK)
+        curses.init_pair(3, curses.COLOR_YELLOW, curses.COLOR_BLACK)
+
+    started_at = time.monotonic()
+    weights = _title_progress_weights(titles)
+    total_weight = sum(weights)
+    current_progress = 0.0
+    title_total_progress = 0.0
+    stage = "Starting MakeMKV..."
+    last_message = ""
+    failures = []
+    failure_details = []
+
+    def render(title_index: int, title: DiscTitle):
+        stdscr.erase()
+        height, width = stdscr.getmaxyx()
+
+        def write_line(row: int, text: str, attribute: int = curses.A_NORMAL):
+            if 0 <= row < height and width > 2:
+                stdscr.addnstr(row, 1, text, width - 2, attribute)
+
+        accent = (
+            curses.color_pair(1) | curses.A_BOLD
+            if has_colors
+            else curses.A_BOLD
+        )
+        success = curses.color_pair(2) if has_colors else curses.A_NORMAL
+        highlight = curses.color_pair(3) if has_colors else curses.A_NORMAL
+        completed_weight = sum(weights[:title_index])
+        overall_progress = (
+            completed_weight + title_total_progress * weights[title_index]
+        ) / total_weight
+        elapsed = int(time.monotonic() - started_at)
+        eta = (
+            _format_elapsed(int(elapsed * (1 - overall_progress) / overall_progress))
+            if overall_progress > 0 and overall_progress < 1
+            else "--:--"
+        )
+
+        write_line(0, "AUTO DISC RIPPER  |  EXPORTING", accent)
+        write_line(1, f"Title {title_index + 1} of {len(titles)}  |  {title.name}")
+        write_line(2, f"Stage: {stage}", highlight)
+        write_line(3, "-" * (width - 2))
+        bar_width = max(8, min(40, width - 24))
+
+        def progress_bar(label: str, progress: float) -> str:
+            percent = int(progress * 100 + 0.5)
+            filled = int(progress * bar_width + 0.5)
+            bar = "#" * filled + "-" * (bar_width - filled)
+            return f"{label:<8} [{bar}] {percent:3}%"
+
+        write_line(4, progress_bar("Current", current_progress), success)
+        write_line(5, progress_bar("Overall", overall_progress), accent)
+        write_line(6, "-" * (width - 2))
+        write_line(
+            7,
+            f"Selected: {len(titles)} titles  |  "
+            f"Elapsed: {_format_elapsed(elapsed)}  |  ETA: {eta}",
+        )
+        write_line(8, f"Saving to: {target_folder}")
+        write_line(9, last_message, highlight)
+        if height < 11:
+            write_line(height - 1, "Resize terminal for full progress details.")
+        stdscr.refresh()
+
+    for title_index, title in enumerate(titles):
+        current_progress = 0.0
+        title_total_progress = 0.0
+        stage = "Preparing title..."
+        saving_active = False
+        cmd = [
+            makemkv_exe,
+            "-r",
+            "--messages=-stdout",
+            "--progress=-same",
+            "mkv",
+            MAKEMKV_DISC,
+            str(title.title_id),
+            str(target_folder),
+        ]
+        title_messages = []
+        last_message = ""
+        render(title_index, title)
+        with subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        ) as process:
+            if process.stdout is None:
+                raise RuntimeError("MakeMKV output stream was not created.")
+            for line in process.stdout:
+                parsed = _parse_makemkv_progress_line(line.strip())
+                if parsed:
+                    progress, total_progress, progress_stage = parsed
+                    if progress_stage is not None:
+                        saving_active = (
+                            progress_stage.strip().casefold()
+                            == "saving to mkv file"
+                        )
+                        if saving_active:
+                            stage = progress_stage
+                    if (
+                        saving_active
+                        and progress is not None
+                        and total_progress is not None
+                    ):
+                        current_progress = progress
+                        title_total_progress = total_progress
+                else:
+                    message = _parse_makemkv_message(line.strip())
+                    if message:
+                        last_message = message
+                        title_messages.append(message)
+                render(title_index, title)
+            return_code = process.wait()
+
+        current_progress = 1.0
+        title_total_progress = 1.0
+        if return_code != 0:
+            failures.append(title.name)
+            stage = f"MakeMKV exited with code {return_code}."
+            failure_details.extend(
+                f"{title.name}: {message}" for message in title_messages
+            )
+        elif title_index == len(titles) - 1:
+            stage = "Export complete."
+        else:
+            stage = "Title complete."
+        render(title_index, title)
+
+    return failures, failure_details
+
+
 def main():
+    global skip_prompt
     makemkv_exe = get_makemkv_exe()
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--skip-prompt", action="store_true", help="automatically rips recommended titles without prompting")
+    args = parser.parse_args()
+    skip_prompt = args.skip_prompt
 
     if OUTPUT_BASE_DIR:
         base_dir = Path(OUTPUT_BASE_DIR)
@@ -459,27 +685,19 @@ def main():
                     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
                     target_folder = base_dir / f"{safe_name}_{timestamp}"
                     target_folder.mkdir(parents=True, exist_ok=True)
-                    print(f"Ripping to: {target_folder}")
-
-                    failures = []
-                    for title in selected_titles:
-                        print(f"Exporting: {title.name}")
-                        cmd = [
-                            makemkv_exe,
-                            "mkv",
-                            MAKEMKV_DISC,
-                            str(title.title_id),
-                            str(target_folder),
-                            "--progress=-same",
-                        ]
-                        result = subprocess.run(cmd, check=False)
-                        if result.returncode != 0:
-                            failures.append(title.name)
+                    failures, failure_details = curses.wrapper(
+                        _export_progress,
+                        makemkv_exe,
+                        selected_titles,
+                        target_folder,
+                    )
 
                     if failures:
                         print(
                             "Failed to export: " + ", ".join(failures)
                         )
+                        for detail in failure_details:
+                            print(f"  {detail}")
                 else:
                     print("No titles selected.")
 
