@@ -15,7 +15,7 @@ import argparse
 
 # --- CONFIGURATION ---
 # Leave as None to use defaults (C:\Rips on Windows, ~/Rips on Ubuntu)
-OUTPUT_BASE_DIR = 'N:/Rips'
+OUTPUT_BASE_DIR = 'N:/Rips' if platform.system() == 'Windows' else '/media/michael/YOTUO/Rips'
 
 # Windows drive letter (e.g., "E:") or Linux device path (e.g., "/dev/sr0")
 DRIVE_ID = "E:" if platform.system() == "Windows" else "/dev/sr0"
@@ -23,11 +23,10 @@ DRIVE_ID = "E:" if platform.system() == "Windows" else "/dev/sr0"
 # MakeMKV disc index ("disc:0" is the first optical drive on both OSes)
 MAKEMKV_DISC = "disc:0"
 
-# Recommended minimum title duration (40 minutes); shorter titles remain selectable.
+# Recommended min and max title durations
+# shorter/longer titles remain selectable.
 MIN_LENGTH_SECONDS = 2400
-
-# Recommended maximum title duration (60 minutes); longer titles remain selectable.
-MAX_LENGTH_SECONDS = 3600
+MAX_LENGTH_SECONDS = 7200
 
 # Optional: Explicit path to makemkvcon if not in your system PATH
 CUSTOM_MAKEMKV_PATH = None

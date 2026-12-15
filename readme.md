@@ -17,6 +17,10 @@ sudo apt install makemkv-bin makemkv-oss
 
 ## MakeMKV Key
 
+If only ripping standard DVDs, you can skip this step.
+
+If ripping anything else (for instance, Blu-ray, UHD, HD-DVD, or BDAV), use
+
 Check [here](https://forum.makemkv.com/forum/viewtopic.php?t=1053) for the latest beta key, or the most recent info about how to get a key.
 
 Open the MakeMKV GUI once and enter this Key under **Help** > **Register**
