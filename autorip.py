@@ -25,8 +25,8 @@ MAKEMKV_DISC = "disc:0"
 
 # Recommended min and max title durations
 # shorter/longer titles remain selectable.
-MIN_LENGTH_SECONDS = 2400
-MAX_LENGTH_SECONDS = 7200
+MIN_LENGTH_SECONDS = 60 * 90 # mins
+MAX_LENGTH_SECONDS = 60 * 180 # mins
 
 # Optional: Explicit path to makemkvcon if not in your system PATH
 CUSTOM_MAKEMKV_PATH = None
@@ -644,12 +644,27 @@ def _export_progress(
 
 def main():
     global skip_prompt
+    global OUTPUT_BASE_DIR
+    global MIN_LENGTH_SECONDS
+    global MAX_LENGTH_SECONDS
     makemkv_exe = get_makemkv_exe()
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--skip-prompt", action="store_true", help="automatically rips recommended titles without prompting")
+    parser.add_argument("--sub-dir", type=str, help="specify a subdirectory under the base output directory for rips")
+    parser.add_argument("--min-len", type=int, help="specify the minimum title length in minutes for recommended titles")
+    parser.add_argument("--max-len", type=int, help="specify the maximum title length in minutes for recommended titles")
     args = parser.parse_args()
     skip_prompt = args.skip_prompt
+    if args.sub_dir:
+        if args.sub_dir.startswith("/") or args.sub_dir.startswith("\\"):
+            print("Error: --sub-dir should be a relative path, not an absolute path.")
+            sys.exit(1)
+        OUTPUT_BASE_DIR = Path(OUTPUT_BASE_DIR) / args.sub_dir
+    if args.min_len is not None:
+        MIN_LENGTH_SECONDS = args.min_len * 60
+    if args.max_len is not None:
+        MAX_LENGTH_SECONDS = args.max_len * 60
 
     if OUTPUT_BASE_DIR:
         base_dir = Path(OUTPUT_BASE_DIR)
